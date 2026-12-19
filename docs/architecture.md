@@ -51,6 +51,7 @@ data\hls\<sessionId>\g<generation>\
 - **低码率直通**：H.264/HEVC + ≤1080p + ≤8Mbps 三重约束同时满足时 `-c:v copy` 直通（音频仍转 AAC）；倍速≠1 / 字幕烧录 / 显式输出参数 / 直通开关关闭时自动回退转码。
 - **字幕**：
   - 文本字幕（SubRip/ASS/WebVTT）→ 服务端用 ffmpeg 转成 WebVTT 缓存到 `data\cache\subs`，客户端作为 `SubtitleConfiguration` 加载，清晰且不吃转码性能；倍速会话按 `(t - start) / speed` 缩放 cue 保证字幕跟随。
+  - 双语字幕（同一时间轴上的多条 cue：ASS 两条同时间 Dialogue、SRT 两个同时间 block，ffmpeg 转出来就是两条时间完全相同的 cue）由 `server/core/vtt.js` 的 `rebaseVtt` **合并成一条多行 cue**。客户端为了让字幕离开画面底边，会给每条 cue 补 `line:88%`；而 Media3 的自动上下叠放只在 cue 没有 `line` 时才生效（`WebvttSubtitle` 会给这些 cue 依次设 `line=-1、-2…`），写了 `line:88%` 就等于关掉叠放，两条 cue 落到同一个 y 上完全重叠。合并成一条后由 StaticLayout 把中英各排一行，`line:88%` 依旧生效。合并只在「像同一句字幕的多个语言版本」时才发生：起点相差 ≤ 0.5s、重叠时长 ≥ 较短那条的 50%、时长相差不超过 3 倍、一组最多并 4 条；前后相接的字幕、以及「长画面说明 + 一句台词」这类不会被误并。合并后行序固定为**中文在上、译文在下**：按各行汉字（只数表意文字，不含假名/全角标点）占非空白字符的比例从高到低排，含假名的行再乘 0.3（日文行排到中文后面），分数相同才保留原文件顺序；所有行都不像中文（最高分<0.3）则不动。不能只判「含不含 CJK 字符」——英文行里带全角标点或假名会被误判成中文行，整组就不重排了。另外同 start 的 cue 严格按文件顺序，不许用 end 兜底排序（否则「结束早的在前」会把双语行序悄悄换掉）。**行序优先听字幕作者的排版**：源轨是 ASS/SSA 时，`server/core/asspos.js` 的 `parseAss` 会读源 ASS 每行样式的 `MarginV`/`Alignment`（以及 `\an`），`rebaseVtt` 第 5 个参数 `heights` 传进去后按高度降序排 —— 因为 ffmpeg 把 ASS 转 WebVTT 时位置信息（`line:`/`align:`）全丢了，而双语 ASS 常用两个样式、中文样式 MarginV 更大（更靠上）。只有位置读不到或各行同高时，才退回上面的「按汉字占比」判定。内嵌 ASS 轨的位置表由 `dumpAssText`（`ffmpeg … -c:s ass -f ass -`）读出来、按窗口缓存成 `data\cache\subs\*.pos.json`；外挂 ASS 直接读源文件。
   - 图形字幕（PGS/DVD/VobSub）→ 无法轻量渲染，改由服务端 `[0:v]...overlay[0:s:N]` 烧录进视频流。
 
 ## 3. 接口与鉴权

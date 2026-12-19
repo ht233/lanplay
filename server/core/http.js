@@ -9,6 +9,8 @@ const { spawn } = require('child_process');
 const {
   mimeType, readJson, writeJson, ensureDir, isSubPath, formatDuration, humanSize, shortHash
 } = require('./util');
+const { rebaseVtt } = require('./vtt');
+const { parseAss } = require('./asspos');
 
 const AUDIO_EXT = ['.mp3', '.flac', '.aac', '.m4a', '.wav', '.ogg', '.opus'];
 const IMAGE_THUMB_EXT = new Set(['.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.avif']);
@@ -364,19 +366,37 @@ function createHttpServer(ctx) {
       // 否则新流的 0 秒对应原片 start 秒，而 cue 还是原片绝对时间 → 全片错位。
       const start = Math.max(0, Number(q.start) || 0);
       let got = null;
+      let info = null;
+      let extFile = null; // 外挂字幕文件路径（external=1 时）
       if (q.external === '1') {
         const ext = library.findExternalSubs(file);
-        const vttPath = ext[index] ? await externalSubtitleToVtt(ext[index].path) : null;
+        extFile = ext[index] ? ext[index].path : null;
+        const vttPath = extFile ? await externalSubtitleToVtt(extFile) : null;
         got = vttPath ? { parts: [{ path: vttPath, base: 0 }], from: 0, full: true } : null;
       } else {
-        got = await ensureSubtitleRange(file, await library.mediaInfo(file), index, start);
+        info = await library.mediaInfo(file);
+        got = await ensureSubtitleRange(file, info, index, start);
       }
       if (!got || !got.parts.length) return sendJson(res, 404, { error: '字幕转换失败' });
-      // 把各窗口拼成一份 VTT，再统一平移到当前流时间轴 + 抬高字幕位置。
-      // 分片时间轴从分片起点算，所以要加 `分片起点 - 流起点`。
-      const chunks = got.parts
-        .filter((p) => fs.existsSync(p.path))
-        .map((p) => rebaseVtt(fs.readFileSync(p.path, 'utf8'), p.base - start, Number(q.line) || 0, Number(q.speed) || 1));
+      // 源轨道是 ASS/SSA 时，读它的「默认上下位置」（样式 MarginV/Alignment）。
+      // ffmpeg 转 WebVTT 会把位置全丢掉，但源里还有 —— 双语行序优先按作者排的版面，
+      // 读不到才退回按内容（汉字占比）猜。
+      const subTrack = info && info.subtitles ? info.subtitles.find((s) => s.subIndex === index) : null;
+      const fromAss = !!(subTrack && /ass|ssa/i.test(String(subTrack.codec || ''))) || !!(extFile && /\.(ass|ssa)$/i.test(extFile));
+      const chunks = [];
+      for (const p of got.parts) {
+        if (!fs.existsSync(p.path)) continue;
+        let pos = null;
+        if (fromAss) {
+          try {
+            if (extFile) pos = parseAss(fs.readFileSync(extFile, 'utf8')); // 外挂 ASS：源文件就在手边
+            else pos = await assHeightMap(file, index, p.base, p.path === subCachePath(file, index, null)); // 内嵌 ASS：抽该轨的 ASS 文本
+          } catch (_) { pos = null; }
+        }
+        // 把各窗口拼成一份 VTT，再统一平移到当前流时间轴 + 抬高字幕位置。
+        // 分片时间轴从分片起点算，所以要加 `分片起点 - 流起点`。
+        chunks.push(rebaseVtt(fs.readFileSync(p.path, 'utf8'), p.base - start, Number(q.line) || 0, Number(q.speed) || 1, pos));
+      }
       if (!chunks.length) return sendJson(res, 404, { error: '字幕转换失败' });
       const body = Buffer.from(chunks[0].replace(/^WEBVTT[^\n]*\n/, 'WEBVTT\n') + chunks.slice(1).map((c) => c.replace(/^WEBVTT[^\n]*\n/, '')).join(''), 'utf8');
       // 排障用：字幕是不是被客户端真的拉走了、按什么时间轴（以前这里没有任何日志，
@@ -790,57 +810,46 @@ function createHttpServer(ctx) {
   }
 
   /**
-   * 把一段 VTT 的时间轴平移 `delta` 秒，并给每条 cue 标 `line:<pct>%`。
-   *
-   * 时间轴关系：`t_流时间 = t_文件时间 + (分片起点 - 流起点)`。
-   * - 整轨缓存（分片起点 = 0）+ 流起点 682.6s → delta = -682.6（字幕减掉已过去的部分）；
-   * - 窗口缓存（分片起点 600）+ 流起点 100s → delta = +500（字幕要往后推）。
-   *
-   * 服务端每次 seek 都重启 ffmpeg，新 HLS 流从 0 开始；而字幕 cue 是原片绝对时间。
-   * 这里统一平移 + 丢掉已经过去的 cue —— 纯内存字符串处理（毫秒级），
-   * 所以 seek 之后字幕是**立刻**跟上，不再需要等 ffmpeg 重新抽一遍。
-   *
-   * speed（补充 22）：倍速会话的输出流时间轴被压缩（ffmpeg setpts/ATempo，
-   * 原片第 T 秒的内容出现在新流的 T/speed 秒处），cue 必须同样缩放：
-   * t' = (t - start) / speed。客户端在字幕 URL 上带 &speed=（applySpeed 后重挂）。
+   * 把内嵌 ASS 轨原样抽成 ASS 文本（`-c:s ass -f ass -` 走 stdout，不解码画面）。
+   * 只为读样式里的位置（MarginV / Alignment）—— ffmpeg 转 WebVTT 时这些全丢了。
    */
-  function rebaseVtt(text, delta, linePercent, speed = 1) {
-    const sp = Number(speed) > 0 ? Number(speed) : 1;
-    const tsToSec = (ts) => {
-      const p = ts.split(':').map(Number);
-      return p.length === 3 ? p[0] * 3600 + p[1] * 60 + p[2] : p[0] * 60 + p[1];
-    };
-    const secToTs = (sec) => {
-      const s = Math.max(0, sec);
-      const h = Math.floor(s / 3600);
-      const m = Math.floor((s % 3600) / 60);
-      const rest = (s % 60).toFixed(3).padStart(6, '0');
-      return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${rest}`;
-    };
-    const blocks = text.replace(/^\uFEFF/, '').split(/\r?\n\r?\n/);
-    const out = [blocks[0] || 'WEBVTT', ''];
-    for (let i = 1; i < blocks.length; i++) {
-      const b = blocks[i].trim();
-      if (!b) continue;
-      const lines = b.split(/\r?\n/);
-      const tIdx = lines.findIndex((l) => /-->/.test(l));
-      if (tIdx < 0) continue;
-      const m = /^(\d{2}:\d{2}(?::\d{2})?\.\d{3})\s*-->\s*(\d{2}:\d{2}(?::\d{2})?\.\d{3})/.exec(lines[tIdx]);
-      if (!m) continue;
-      // 先平移到流时间轴，再按倍速压缩（speed=1 时除法为恒等，不影响正常播放）
-      let start = (tsToSec(m[1]) + delta) / sp;
-      let end = (tsToSec(m[2]) + delta) / sp;
-      if (end <= 0) continue; // 整条已在流起点之前：丢弃
-      if (start < 0) start = 0;
-      if (end < start + 0.05) end = start + 0.05;
-      // 原有 cue 设置（如 align/position）保留，只补 / 覆盖 line
-      const settings = lines[tIdx].slice(m[0].length).trim();
-      const keep = settings.split(/\s+/).filter((x) => x && !x.startsWith('line:'));
-      if (linePercent) keep.push(`line:${linePercent}%`);
-      lines[tIdx] = `${secToTs(start)} --> ${secToTs(end)}${keep.length ? ' ' + keep.join(' ') : ''}`;
-      out.push(lines.join('\n'), '');
-    }
-    return out.join('\n');
+  function dumpAssText(file, index, winStart, full) {
+    return new Promise((resolve) => {
+      if (!file || !fs.existsSync(file)) return resolve(null);
+      const args = ['-hide_banner', '-loglevel', 'error'];
+      if (winStart > 0) args.push('-ss', String(winStart));
+      args.push('-i', file, '-map', `0:s:${index}`);
+      if (!full) args.push('-t', String(SUB_WINDOW)); // 整轨缓存就抽整条轨（小文件才走这条路）
+      args.push('-c:s', 'ass', '-f', 'ass', '-');
+      let p;
+      try {
+        p = spawn(ffmpeg.ffmpegPath, args, { windowsHide: true });
+      } catch (_) { return resolve(null); }
+      const buf = [];
+      p.stdout.on('data', (d) => buf.push(d));
+      p.on('close', () => {
+        const s = Buffer.concat(buf).toString('utf8');
+        resolve(/\[Events\]/i.test(s) ? s : null);
+      });
+      p.on('error', () => resolve(null));
+    });
+  }
+
+  /**
+   * 该字幕轨的「每行默认上下位置」表：`{ 行文本: 高度 }`（高度大 = 靠上）。
+   * 表按行文本做键（不是时间），所以一份 JSON 对整部片的所有窗口都管用，抽一次缓存。
+   */
+  async function assHeightMap(file, index, winStart, full = false) {
+    const cache = subCachePath(file, index, full ? null : winStart) + '.pos.json';
+    try {
+      if (fs.existsSync(cache)) return JSON.parse(fs.readFileSync(cache, 'utf8'));
+    } catch (_) { /* 缓存坏了就重建 */ }
+    const text = await dumpAssText(file, index, winStart, full);
+    if (!text) return null;
+    const map = parseAss(text);
+    if (!Object.keys(map).length) return null;
+    try { fs.writeFileSync(cache, JSON.stringify(map)); } catch (_) { /* 写不进也不影响本次 */ }
+    return map;
   }
 
   function notFound(res) {

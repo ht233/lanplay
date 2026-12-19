@@ -122,3 +122,18 @@ Android Lint：**0 error**。模拟器实测暴露的问题（seek 时间轴、�
 - ② 循环:列表 → long_3min 播完自动切下一集 ✔；切回循环:关闭 → scrub 至近片尾 → 播完即停回列表（不连播）✔。
 - 回归：Android 单测 37/37、APK 6,498,341B；server-test 84/84、server-edge 27/27、burn-smoke 3/3 PASS。
 - 产物：dist 478.7MB；LanPlay-1.0.1-win64+apk.zip（102 entries，包内 transcode.js 含修复确认；控制栏 2s 调整后随 v1.0.1 资产一并更新）。
+
+## 八、补充 35：双语字幕重叠 / 行序修复（行序优先按源 ASS 的上下位置）
+
+**用户反馈**：双语字幕同一时间的两条 cue 叠在一起看不清 → 修后「字幕上下颠倒了，本来中文在上其它在下」→ 再修后仍「中文在下面」→ 追问中日双语 → 最后问「你是按内容匹配的？不能按字幕里默认的上下位置吗」。
+
+**根因**：客户端给每条字幕 cue 的 URL 带 `line=88`，服务端 `rebaseVtt` 写成 `line:88%`；而 Media3 的自动上下叠放只在 cue 没有 `line` 时生效（`WebvttSubtitle` 依次设 `line=-1、-2…`），写了 `line:88%` 就把叠放关掉了 → 同一时刻的两条语言 cue 落在同一个 y。另两个次级原因：① `mergeOverlappingCues` 排序曾用 start→end→index 兜底，同 start 时「结束早的在前」会悄悄换掉行序；② 行序判定曾用「含不含 CJK 字符」，英文行里带全角标点/假名会被当成中文行 → 整组不重排。
+
+**修复**（server/core/vtt.js、http.js，新增 server/core/asspos.js）：
+- 同一句字幕的多语言 cue **合并成一条多行 cue**（StaticLayout 天然竖排，`line:88%` 依旧生效）。合并条件：起点差 ≤0.5s、重叠 ≥ 较短那条的 50%、时长差 ≤3 倍、一组 ≤4 条。
+- 行序**优先按源 ASS 的默认上下位置**：`asspos.parseAss` 解析 `[V4+ Styles]` / `[Events]` 的 `MarginV`、`Alignment`（含 `\an`、事件级 MarginV）→ `{ 行文本: 高度 }`，`rebaseVtt` 第 5 参 heights 按高度降序排；读不到位置 / 各行同高 / 源是 SRT·VTT 时才退回「汉字占非空白字符比例」（含假名 ×0.3，最高分 <0.3 不动）。内嵌 ASS 轨用 `ffmpeg -c:s ass -f ass -` 抽文本（缓存 `data\cache\subs\*.pos.json`），外挂 ASS 直接读源文件。实测 `ffmpeg -i x.ass -f webvtt -` 会把位置（line:/align:）全丢掉，所以只能回头读源 ASS。
+
+**验证**：
+- `tools/vtt-test.js` 47/47 通过（原 38 + 位置优先 5 + asspos 4）。
+- e2e（无 GUI 服务端 + 内嵌 ASS 的 mkv）：中文样式 MarginV 80 / 英文 20 → 中文在上；对调（中文 20 / 英文 80）→ 英文在上（位置压过内容判定）。
+- 产物：dist 清掉 data 后 103 entries、`LanPlay-1.0.1-win64.zip` 195,769,854B；重打 `LanPlay-1.0.1-win64+apk.zip`（104 entries）替换 v1.0.1 资产。

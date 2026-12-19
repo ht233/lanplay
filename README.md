@@ -221,6 +221,7 @@ cd lanplay
 node tools\server-test.js        # 主功能 84 项：接口/鉴权/媒体源/浏览/播放/字幕/缩略图/GUI 管理
 node tools\server-edge-test.js   # 边界 27 项：目录监听/异常恢复/转码参数/路径边界/安全/静态资源
 node tools\burn-smoke.js         # 字幕烧录冒烟 3 项（需服务端已启动，任一 FAIL 退出码 1）
+node tools\vtt-test.js           # 字幕 VTT 后处理单测 47 项：双语 cue 合并 / 行序（含 ASS MarginV 位置优先） / 时间轴平移 / 倍速（不需要服务端）
 ```
 
 支持 `--base=http://IP:端口` 指定目标、`--filter=关键字` 只跑部分用例。
