@@ -137,3 +137,18 @@ Android Lint：**0 error**。模拟器实测暴露的问题（seek 时间轴、�
 - `tools/vtt-test.js` 47/47 通过（原 38 + 位置优先 5 + asspos 4）。
 - e2e（无 GUI 服务端 + 内嵌 ASS 的 mkv）：中文样式 MarginV 80 / 英文 20 → 中文在上；对调（中文 20 / 英文 80）→ 英文在上（位置压过内容判定）。
 - 产物：dist 清掉 data 后 103 entries、`LanPlay-1.0.1-win64.zip` 195,769,854B；重打 `LanPlay-1.0.1-win64+apk.zip`（104 entries）替换 v1.0.1 资产。
+## 九、补充 36：残留重叠的 cue 叠放（备注 / 同时说话 / 多于 4 条不再叠在一起）
+
+**用户反馈**：「有些情况下还是会重叠，就是比如有备注或同时说话，这是可能不止两行字幕，可能3行或更多行，语言也可能同时是一种语言，这种情况会触发。」
+
+**根因**：补充 35 的合并只在「同一句字幕的多语言版本」时才成立（起点差 ≤0.5s、重叠 ≥ 较短那条 50%、时长差 ≤3 倍、一组 ≤4 条）。以下情况合并不掉，两块都写 `line:88%`（顶对齐 88%）→ 同一时刻落在同一个 y 上完全重叠：① 长时间备注压着短台词（时长差 >3 倍）；② 同时说话（起点/时长对不上）；③ 同一时刻多于 4 条（超过 MAX_MERGE_CUES，剩下另起一组）；④ 部分重叠（重叠不足较短那条 50%）。而 Media3 的自动叠放（`WebvttSubtitle` 给没写 line 的 cue 依次设 line=-1,-2…）在 cue 写了 `line:` 时就被关掉了。
+
+**修复**（server/core/vtt.js）：
+- 新增 `stackOverlappingCues(cues)`（rebaseVtt 里 `mergeOverlappingCues` 之后、仅当 linePercent 为真时调用）：合并完还有时间重叠的 cue，按先后（=merge 输出顺序=start 序）从下往上排，`rowsBelow = max(前序重叠块的 rowsBelow + 该块行数)`，`stacked=true`。
+- 输出时 `stacked` 的 cue 改用**行号**写法 `line:-${2+rowsBelow}`（`STACK_BASE_LINE=2`）：SubtitlePainter 对 LINE_TYPE_NUMBER 负数是 `textTop = (line+1)*firstLineHeight + parentBottom - textHeight` → 块底 = 画面底往上 (K-1) 行：line:-2 在最下（≈ line:88% 的位置，块底离底 1 行）、上面的块 `line:-6` 等。行高是画的时候实测的 `firstLineHeight`，不按密度的百分比去猜（`WebvttCueParser.parseLineAttribute` 对不带 % 的 line 用 Integer.parseInt → LINE_TYPE_NUMBER，lineAnchor 默认 start）；同一时间簇里各块都用行号，彼此间距就是实打实的行高。不和别人撞的 cue 仍 `line:88%` 不变（零回归）。
+- 注意：Media3 自带的自动叠放（line=-1,-2…）按「1 块=1 行」算，多行块（合并过的双语块）会撞，所以不能靠它，得自己按块的行数累加。
+
+**验证**：
+- `tools/vtt-test.js` 54/54 通过（新增 7 项：5 条同时间→2 块 line:-2 / line:-6、备注+台词不硬并→line:-2 / line:-3、单条仍 line:88%）。
+- 实测 Media3 源码（media3-ui 1.4.1 SubtitlePainter:331-357、media3-extractor WebvttSubtitle.getCues / WebvttCueParser.parseLineAttribute）确认行号语义。
+- 产物：dist 的 server/core/vtt.js 同步后重打 zip，替换 v1.0.1 资产。

@@ -254,5 +254,35 @@ console.log('== asspos.parseAss：从 ASS 源读位置 ==');
   check('\\an8 顶部对齐 → 分数最高', m['顶部注释'] > 1000);
 }
 
+console.log('== 叠放：合并完还重叠的块（备注 / 同时说话 / 多于 4 条）→ 行号从下往上排 ==');
+{
+  // 同一时刻 5 条（合并上限 4）：前 4 条并成一块，第 5 条另一块
+  const five = vtt('WEBVTT', '',
+    '00:01.000 --> 00:04.000', '甲', '',
+    '00:01.000 --> 00:04.000', '乙', '',
+    '00:01.000 --> 00:04.000', '丙', '',
+    '00:01.000 --> 00:04.000', '丁', '',
+    '00:01.000 --> 00:04.000', '戊', '');
+  const out = rebaseVtt(five, 0, 88, 1);
+  check('5 条同时间 → 2 块', countCues(out) === 2);
+  check('下面那块用 line:-2（块底=画面底往上 1 行）', out.includes('line:-2\n'));
+  check('上面那块用 line:-6（下面 4 行 + 基数 2）', out.includes('line:-6\n'));
+  check('叠放时不再写 line:88%', !out.includes('line:88%'));
+}
+{
+  // 长时间「备注」压着短台词：时长差 5 倍 → 不合并 → 两块叠放
+  const note = vtt('WEBVTT', '',
+    '00:01.000 --> 00:11.000', '♪ 背景音乐', '',
+    '00:01.000 --> 00:03.000', '台词一句', '');
+  const out = rebaseVtt(note, 0, 88, 1);
+  check('备注 + 台词 2 块都保留（不硬并）', countCues(out) === 2);
+  check('两块都用行号（-2 / -3，相邻不重叠）', out.includes('line:-2\n') && out.includes('line:-3\n'));
+}
+{
+  // 不重叠的 cue 不动：仍是 line:88%
+  const single = vtt('WEBVTT', '', '00:01.000 --> 00:04.000', '一句', '');
+  check('不重叠 → 仍 line:88%', rebaseVtt(single, 0, 88, 1).includes('line:88%'));
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

@@ -26,9 +26,18 @@
  * 合并后的行序是**中文在上、译文在下**。不能照抄原文件里的 cue 顺序：双语
  * 字幕常见「原文在前、译文在后」的写法（英文在那条、中文在这条），按原顺序
  * 拼出来中文就跑到下面去了。所以合并后按「汉字占比」重排（orderBilingualLines）。
+ *
+ * 合并不完的怎么办：有「备注 / 同时说话」时同一时刻会出现好几块（时长差太多、
+ * 起点也对不上，合并条件不成立），两块都拿 line:88% 还是会叠在同一处。
+ * 而 Media3 的自动叠放（WebvttSubtitle：line = -1、-2…）只在 cue 没写 line 时
+ * 才生效 —— 写了 line:88% 就全关了。所以最后还有一道 stackOverlappingCues：
+ * 还有时间重叠的 cue，按先后从下往上用行号 line:-2、-6… 排开。
  */
 
 const CUE_TIME = /^(\d{2}:\d{2}(?::\d{2})?\.\d{3})\s*-->\s*(\d{2}:\d{2}(?::\d{2})?\.\d{3})/;
+
+/** 叠放时最下面那块的 line 行号基数：-2 → 块底 = 画面底往上 1 行（≈88% 那块的位置） */
+const STACK_BASE_LINE = 2;
 
 /** 重叠时长占「较短那条」的比例下限 */
 const MERGE_OVERLAP_RATIO = 0.5;
@@ -159,6 +168,38 @@ function finishGroup(group, heights) {
 }
 
 /**
+ * 合并完还有时间重叠的 cue（备注 / 同时说话 / 多于 4 条…）→ 按从下往上叠放。
+ *
+ * 位置用 line 的**行号**写法（line:-2、line:-6…，Cue.LINE_TYPE_NUMBER）而不是百分比：
+ * SubtitlePainter 对行号是 `textTop = (line + 1) * firstLineHeight + parentBottom - textHeight`，
+ * 也就是「块底 = 画面底往上 (line + 1) 行」，行高是画的时候实测的、不用猜
+ * （line:-1 贴底，line:-2 上面留一行，≈ line:88% 的位置）。
+ * 同一时间簇里的块都用行号，彼此间距就是实打实的行高。
+ *
+ * 只有「孤零零、不和别人撞」的 cue 才继续用 line:88%（原本的表现，不动）。
+ */
+function stackOverlappingCues(cues) {
+  const n = cues.length;
+  for (let i = 0; i < n; i++) {
+    const c = cues[i];
+    c.lines = Math.max(1, c.text.filter((l) => String(l).trim() !== '').length);
+    c.rowsBelow = 0;
+    c.stacked = false;
+  }
+  for (let i = 0; i < n; i++) {
+    const c = cues[i];
+    for (let j = 0; j < n; j++) {
+      if (j === i) continue;
+      if (cues[j].start < c.end && c.start < cues[j].end) {
+        c.stacked = true;
+        if (j < i) c.rowsBelow = Math.max(c.rowsBelow, cues[j].rowsBelow + cues[j].lines);
+      }
+    }
+  }
+  return cues;
+}
+
+/**
  * 把一段 VTT 的时间轴平移 `delta` 秒，并给每条 cue 标 `line:<pct>%`。
  *
  * 时间轴关系：`t_流时间 = t_文件时间 + (分片起点 - 流起点)`。
@@ -209,14 +250,16 @@ function rebaseVtt(text, delta, linePercent, speed = 1, heights = null) {
   }
 
   const merged = mergeOverlappingCues(cues, heights);
+  if (linePercent) stackOverlappingCues(merged);
   const out = [blocks[0] || 'WEBVTT', ''];
   for (const c of merged) {
     const keep = c.settings.slice();
-    if (linePercent) keep.push(`line:${linePercent}%`);
+    if (c.stacked) keep.push(`line:-${STACK_BASE_LINE + c.rowsBelow}`);
+    else if (linePercent) keep.push(`line:${linePercent}%`);
     const timeLine = `${secToTs(c.start)} --> ${secToTs(c.end)}${keep.length ? ' ' + keep.join(' ') : ''}`;
     out.push([...c.id, timeLine, ...c.text].join('\n'), '');
   }
   return out.join('\n');
 }
 
-module.exports = { rebaseVtt, mergeOverlappingCues, tsToSec, secToTs };
+module.exports = { rebaseVtt, mergeOverlappingCues, stackOverlappingCues, tsToSec, secToTs };
